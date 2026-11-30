@@ -547,7 +547,7 @@ local function spawn_turret(spawn)
 			if ent.hp <= 0 then
 				spawn.dead = true
 				back_tracks.enemies[ent.uid].dead = true
-				back_tracks.spawn_explosion(pos, 1.3)
+				back_tracks.spawn_explosion(pos, 1.0)
 				if killer_name then
 					back_tracks.register_kill(killer_name)
 				end

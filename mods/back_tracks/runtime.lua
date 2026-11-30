@@ -818,7 +818,15 @@ function back_tracks.spawn_explosion(pos, scale)
 		glow = 10,
 		texture = "[fill:16x16:#FFEE44",
 	})
-	-- TODO: Play explosion sound effect here
+	local is_small = (s <= 1.25)
+	core.sound_play({
+		name = "bomb",
+		gain = is_small and 0.2 or 1.0,
+		pitch = is_small and 2.0 or 1.0,
+	}, {
+		pos = pos,
+		max_hear_distance = is_small and 64 or 96,
+	})
 end
 
 function back_tracks.damage_player(name, amount)
@@ -1004,6 +1012,7 @@ core.register_entity(MODNAME .. ":bomb", {
 	},
 
 	on_activate = function(self)
+		self.drop_sound_handle = nil
 		self.vel = vector.zero()
 		self.rot = vector.zero()
 		self.age = 0.0
@@ -1022,6 +1031,10 @@ core.register_entity(MODNAME .. ":bomb", {
 		self.age = self.age + dt
 		if self.age > 8.0 or pos.y < -40.0 then
 			self.object:remove()
+			if self.drop_sound_handle then
+				core.sound_stop(self.drop_sound_handle)
+				self.drop_sound_handle = nil
+			end
 			return
 		end
 
@@ -1098,6 +1111,10 @@ core.register_entity(MODNAME .. ":bomb", {
 
 		if hit or mouth_hit then
 			local det_pos = (hit and hit.intersection_point) or next_pos
+			if self.drop_sound_handle then
+				core.sound_stop(self.drop_sound_handle)
+				self.drop_sound_handle = nil
+			end
 			back_tracks.spawn_explosion(det_pos, 1.7)
 			core.add_particlespawner({
 				amount = 24,
@@ -1160,7 +1177,13 @@ local function drop_bomb(player, state)
 			math.min(state.vel.y * 0.25, 0.0) - 5.5,
 			state.vel.z * 0.48
 		)
-		ent.owner_name = player:get_player_name()
+		local pname = player:get_player_name()
+		ent.owner_name = pname
+		ent.drop_sound_handle = core.sound_play("bomb_drop", {
+			to_player = pname,
+			gain = 0.75,
+			loop = false,
+		})
 		state.bomb_cooldown = BOMB_COOLDOWN
 	end
 end
@@ -1549,6 +1572,110 @@ local function update_truck_animation(state, controls, dt)
 	elseif math.abs(target_speed - state.last_anim_speed) >= 0.05 then
 		truck:update_animation("drive", { speed = target_speed })
 		state.last_anim_speed = target_speed
+	end
+end
+
+local function update_engine_sound(name, state, controls)
+	local audio = state and state.engine_audio
+	if not state or not controls or not active_drivers[name] then
+		if audio then
+			if audio.handle then
+				core.sound_stop(audio.handle)
+				audio.handle = nil
+			end
+			if audio.fading then
+				for i = 1, #audio.fading do
+					core.sound_stop(audio.fading[i].handle)
+				end
+				audio.fading = nil
+			end
+			state.engine_audio = nil
+		end
+		return
+	end
+
+	local NUM_GEARS = 20
+	local PITCH_MIN, PITCH_MAX = 0.60, 1.10
+	local GAIN_MIN,  GAIN_MAX  = 0.10, 0.20
+	local HIGH_SPEED = 45.0
+	local FADE_IN_TIME = 0.25       -- Gentle swell-in for incoming gear
+	local FADE_OUT_TIME = 0.65      -- Longer, softer tail for outgoing gear
+	local MIN_SHIFT_INTERVAL = 0.22 -- Gives each pitch step more time before shifting
+
+	if not audio then
+		local step = HIGH_SPEED / (NUM_GEARS - 1)
+		local hyst = step * 0.25 -- ~0.69 speed units of hysteresis per gear boundary
+		local gears = {}
+		for i = 1, NUM_GEARS do
+			local t = (i - 1) / (NUM_GEARS - 1)
+			gears[i] = {
+				pitch = PITCH_MIN + (PITCH_MAX - PITCH_MIN) * t,
+				gain  = GAIN_MIN  + (GAIN_MAX  - GAIN_MIN)  * t,
+				up    = (i < NUM_GEARS) and ((i - 0.5) * step + hyst) or 1e9,
+				down  = (i > 1)         and ((i - 1.5) * step - hyst) or -1.0,
+			}
+		end
+
+		audio = {
+			gears = gears,
+			gear = 1,
+			handle = nil,
+			fading = {},
+			gain = gears[1].gain,
+			last_shift_us = 0,
+		}
+		state.engine_audio = audio
+	end
+
+	-- Absolute speed along forward/reverse direction (reverse behaves the same as forward)
+	local eff_speed = math.abs(vector.dot(state.vel, state.forward))
+
+	-- Full speed when in the air and the wheels are spinning at full speed
+	if state.air_wheels_spinning or (state.air_time >= AIR_ANIM_GRACE and (controls.up or controls.down)) then
+		eff_speed = math.max(eff_speed, 35.0)
+	end
+
+	local gears = audio.gears
+	local gear = audio.gear
+	while gear < NUM_GEARS and eff_speed >= gears[gear].up do
+		gear = gear + 1
+	end
+	while gear > 1 and eff_speed < gears[gear].down do
+		gear = gear - 1
+	end
+
+	local now_us = core.get_us_time()
+	local can_shift = (not audio.handle) or ((now_us - audio.last_shift_us) >= (MIN_SHIFT_INTERVAL * 1e6))
+
+	if (gear ~= audio.gear and can_shift) or not audio.handle then
+		local spec = gears[gear]
+
+		for i = #audio.fading, 1, -1 do
+			if audio.fading[i].until_us <= now_us then
+				table.remove(audio.fading, i)
+			end
+		end
+
+		if audio.handle then
+			core.sound_fade(audio.handle, audio.gain / FADE_OUT_TIME, 0.0)
+			audio.fading[#audio.fading + 1] = {
+				handle = audio.handle,
+				until_us = now_us + FADE_OUT_TIME * 1e6,
+			}
+		end
+
+		audio.handle = core.sound_play({
+			name = "engine",
+			gain = spec.gain,
+			pitch = spec.pitch,
+			fade = spec.gain / FADE_IN_TIME,
+		}, {
+			to_player = name,
+			loop = true,
+		})
+		audio.gear = gear
+		audio.gain = spec.gain
+		audio.last_shift_us = now_us
 	end
 end
 
@@ -2290,6 +2417,11 @@ local function enter_truck_mode(player)
 	}
 
 	active_drivers[name] = state
+	state.theme_handle = core.sound_play("main_theme", {
+		to_player = name,
+		gain = 0.18,
+		loop = true,
+	})
 	set_truck_camera_mode(player, state, false)
 	sync_next_checkpoint_marker(name, player, state)
 	update_truck_animation(state, {}, 0)
@@ -2301,6 +2433,11 @@ local function exit_truck_mode(player, _silent)
 	if not state then return end
 
 	active_drivers[name] = nil
+	if state.theme_handle then
+		core.sound_stop(state.theme_handle)
+		state.theme_handle = nil
+	end
+	update_engine_sound(name, state)
 	clear_light_list(state.light_nodes)
 
 	if state.waypoint_hud then
@@ -2339,14 +2476,14 @@ end
 -- Join / Respawn / Night-Dusk Atmosphere
 -----------------------------------------
 local function apply_dusk_atmosphere(player)
-	player:override_day_night_ratio(0.40)
+	player:override_day_night_ratio(0.60)
 	player:set_sky({
 		type = "regular",
 		sky_color = {
 			day_sky = "#2A1B2E",
-			day_horizon = "#663322",
+			day_horizon = "#763826",
 			dawn_sky = "#241628",
-			dawn_horizon = "#773822",
+			dawn_horizon = "#873926",
 			night_sky = "#0C0914",
 			night_horizon = "#2B1822",
 			indoors = "#0C0914",
@@ -2426,6 +2563,11 @@ core.register_globalstep(function(dtime)
 				if state.cam_mount and state.cam_mount:is_valid() then state.cam_mount:remove() end
 				if state.truck and state.truck:is_valid() then state.truck:remove() end
 				active_drivers[name] = nil
+				update_engine_sound(name, state)
+				if state.theme_handle then
+					core.sound_stop(state.theme_handle)
+					state.theme_handle = nil
+				end
 			end
 		else
 			local controls = player:get_player_control()
@@ -2455,6 +2597,7 @@ core.register_globalstep(function(dtime)
 			state.truck:set_rotation(truck_rot)
 
 			update_truck_animation(state, controls, clamped_dt)
+			update_engine_sound(name, state, controls)
 
 			-- Update slewing aim direction & screen-space reticle
 			step_aim_reticle(name, player, state, clamped_dt)

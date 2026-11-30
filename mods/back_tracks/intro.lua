@@ -309,6 +309,46 @@ local function sync_camera(name, player, st, cam_pos, look_pt, dt, force_cut)
 	set_camera_look(player, cam_pos, look_pt)
 end
 
+local function update_intro_audio(name, st, scene, cam_pos)
+	if not st then return end
+
+	if not scene then
+		if st.wind_handle then
+			core.sound_stop(st.wind_handle)
+			st.wind_handle = nil
+		end
+		if st.engine_handle then
+			core.sound_stop(st.engine_handle)
+			st.engine_handle = nil
+		end
+		return
+	end
+
+	if not st.wind_handle then
+		st.wind_handle = core.sound_play("wind", {
+			to_player = name,
+			gain = 0.55,
+			loop = true,
+		})
+	end
+
+	-- Swell in the idling engine sound as the camera closes in on the waiting truck
+	if scene.show_truck and cam_pos and not st.engine_handle then
+		local dist = vector.distance(cam_pos, START_POS)
+		if dist <= 18.0 then
+			st.engine_handle = core.sound_play({
+				name = "engine",
+				gain = 0.20,
+				pitch = 0.60,
+				fade = 0.50 / 1.8,
+			}, {
+				to_player = name,
+				loop = true,
+			})
+		end
+	end
+end
+
 -----------------------------------------
 -- Cleanup & Transition to Mission
 -----------------------------------------
@@ -317,6 +357,7 @@ local function cleanup_intro(name, player, restore_player)
 	if not st then return end
 	intro_players[name] = nil
 	back_tracks.intro_view_positions[name] = nil
+	update_intro_audio(name, st, nil)
 
 	if st.preview_truck and st.preview_truck:is_valid() then
 		st.preview_truck:remove()
@@ -489,6 +530,7 @@ function back_tracks.start_intro(player)
 		last_text = "",
 		last_text_col = TEXT_COLOR_HEX,
 	}
+	update_intro_audio(name, intro_players[name], s1, s1.pos_a)
 end
 
 -----------------------------------------
@@ -596,6 +638,7 @@ core.register_globalstep(function(dtime)
 						local look_pt = lerp_vec(scene.look_a, scene.look_b, u)
 
 						sync_camera(name, player, st, cam_pos, look_pt, dt, cut_now)
+						update_intro_audio(name, st, scene, cam_pos)
 
 						if scene.show_truck then
 							ensure_preview_truck(name, st)
